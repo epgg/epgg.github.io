@@ -1,0 +1,95 @@
+name: Publish EG3 documentation
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check EG3 main and CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.check.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - run: node --test .github/source.test.mjs
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/source.mjs
+
+  build:
+    name: Build and verify the guide
+    needs: check
+    if: needs.check.outputs.revision != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: twlab/eg3
+          ref: ${{ needs.check.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.x
+          package-manager-cache: false
+      - name: Build the site with the published npm archive
+        run: |
+          corepack enable
+          yarn install --frozen-lockfile --non-interactive
+          python3 -B scripts/package_refbed.py --check
+          yarn workspace eg3-docs build:site
+      - name: Verify pages and downloads
+        working-directory: docs/build
+        env:
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          test -z "$(find . -type l -print -quit)"
+          for file in index.html embedding.html installation.html genomehub.html aws-mirror.html \
+            downloads/embed/index.html downloads/embed/embed.js downloads/eg3-mirror.yaml; do
+            test -s "$file"
+          done
+          for file in downloads/embed/eg3-embed.zip downloads/eg3-genomehub-tools.zip downloads/refbed/eg3-refbed-tools.zip; do
+            unzip -tq "$file"
+          done
+          printf '{"revision":"%s"}\n' "$REVISION" > eg3-build.json
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        with:
+          path: docs/build
+
+  publish:
+    name: Publish to epgg.github.io
+    needs: [check, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Stop if EG3 main changed during the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: test "$(gh api repos/twlab/eg3/commits/main --jq .sha)" = "$REVISION"
+      - id: pages
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
